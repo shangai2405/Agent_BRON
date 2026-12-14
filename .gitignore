@@ -144,3 +144,6 @@ bron-source/arango_root_password
 
 # Local scan history (generated at runtime)
 backend/data/scans.db
+
+# Generated at runtime (the classifier retrains itself if this is missing)
+backend/agent/tech_model.joblib

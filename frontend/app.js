@@ -434,7 +434,16 @@ function renderCveListMarkup(cvesList, errorsList) {
       
       var techVersionHtml = "";
       if (cve.tech_version) {
-        techVersionHtml = '<span class="cve-tech-tag">v' + cve.tech_version + '</span>';
+        techVersionHtml = '<span class="cve-tech-tag">v' + escapeHtml(cve.tech_version) + '</span>';
+      }
+
+      // Version match: "confirmed" = NVD match criteria cover the detected version;
+      // "version_unknown" = product matched but no version was seen, so it is only possible.
+      var matchBadgeHtml = "";
+      if (cve.match_status === "version_unknown") {
+        matchBadgeHtml = '<span class="cve-match-tag cve-match-possible" title="No version detected: this CVE affects some version of the product">possible</span>';
+      } else if (cve.match_status === "confirmed") {
+        matchBadgeHtml = '<span class="cve-match-tag cve-match-confirmed" title="Detected version is inside this CVE\'s affected range">version match</span>';
       }
 
       // Metasploit Exploit Availability Badge
@@ -478,6 +487,7 @@ function renderCveListMarkup(cvesList, errorsList) {
             '<span class="cvss-score">CVSS ' + cve.cvss_score + '</span>' +
             '<span class="cve-tech-tag">' + escapeHtml(cve.tech) + '</span>' +
             techVersionHtml +
+            matchBadgeHtml +
             '<span class="cve-expand-indicator"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="14" height="14"><polyline points="6 9 12 15 18 9"></polyline></svg></span>' +
           '</div>' +
           '<div class="cve-desc">' + escapeHtml(cve.description) + '</div>' +

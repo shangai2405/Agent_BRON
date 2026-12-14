@@ -6,6 +6,7 @@ from dotenv import load_dotenv
 
 from .msf_client import MSFClient
 from .msf_mapper import MSFMapper
+from .cpe import vendor_product, clean_version, build_cpe, cve_affects_version
 
 load_dotenv()
 
@@ -166,49 +167,83 @@ def enrich_cve_details(cve):
     cve["attacker_action"] = attacker_action
     cve["solution"] = solution
 
-# query nvd to get cves for technology....
-def fetch_cves(tech, max_results=5):
-    keyword = tech.get("cpe_keyword", tech.get("name",""))
-    params = {"keywordSearch": keyword, "resultsPerPage": max_results}
+def _nvd_get(params):
+    """One NVD CVE API call. The API key goes in the apiKey header (NVD 2.0 rule)."""
     headers = {}
-    # NVD requires the API key as an HTTP header (not a query param) — header method returns 200....
     nvd_key = os.getenv("NVD_API_KEY")
     if nvd_key:
         headers["apiKey"] = nvd_key
+    resp = requests.get(NVD_API, params=params, headers=headers, timeout=30)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def _to_record(cve, tech, match_status):
+    cve_id = cve.get("id", "Unknown")
+    description = next((d["value"] for d in cve.get("descriptions", []) if d.get("lang") == "en"), "")
+    cvss_score, severity = 0.0, "UNKNOWN"
+    for key in ["cvssMetricV31", "cvssMetricV30", "cvssMetricV2"]:
+        ml = cve.get("metrics", {}).get(key, [])
+        if ml:
+            cd = ml[0].get("cvssData", {})
+            cvss_score = cd.get("baseScore", 0.0)
+            severity = (ml[0].get("baseSeverity") or cd.get("baseSeverity") or cvss_to_sev(cvss_score)).upper()
+            break
+    cwes = [d["value"] for w in cve.get("weaknesses", []) for d in w.get("description", [])
+            if d.get("value", "").startswith("CWE-")]
+    record = {
+        "cve_id": cve_id, "tech": tech["name"], "tech_version": tech.get("version"),
+        "description": description,
+        "cvss_score": cvss_score, "severity": severity,
+        "severity_color": SEV_COLORS.get(severity, "#888888"),
+        "cwes": cwes, "published": cve.get("published", "")[:10],
+        "nvd_url": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
+        # "confirmed": CPE match criteria cover the detected version.
+        # "version_unknown": product matches but recon could not read a version.
+        "match_status": match_status,
+    }
+    enrich_cve_details(record)
+    return record
+
+
+# query nvd to get cves for one detected technology....
+def fetch_cves(tech, max_results=10):
+    """
+    Version-aware lookup (see agent/cpe.py for why keywordSearch was dropped).
+    Returns at most max_results CVEs, highest CVSS first.
+    """
+    vp = vendor_product(tech)
+    if vp is None:
+        return [{"error": "no CPE vendor/product known for this technology", "tech": tech["name"]}]
+    vendor, product = vp
+    version = clean_version(tech.get("version"))
+
     try:
-        resp = requests.get(NVD_API, params=params, headers=headers, timeout=15)
-        resp.raise_for_status()
-        data = resp.json()
+        if version:
+            try:
+                # NVD evaluates the version against each CVE's match criteria (incl. ranges).
+                data = _nvd_get({"cpeName": build_cpe(vendor, product, version), "noRejected": ""})
+            except requests.HTTPError:
+                # cpeName not in NVD's CPE dictionary: pull the product's CVEs and filter locally.
+                data = _nvd_get({"virtualMatchString": build_cpe(vendor, product), "noRejected": ""})
+        else:
+            data = _nvd_get({"virtualMatchString": build_cpe(vendor, product), "noRejected": ""})
     except Exception as e:
         return [{"error": str(e), "tech": tech["name"]}]
 
     cves = []
-    # loop vulnerabilities in json response....
     for vuln in data.get("vulnerabilities", []):
         cve = vuln.get("cve", {})
-        cve_id = cve.get("id", "Unknown")
-        description = next((d["value"] for d in cve.get("descriptions",[]) if d.get("lang")=="en"), "")
-        cvss_score, severity = 0.0, "UNKNOWN"
-        # loop metrics keys to grab cvss score....
-        for key in ["cvssMetricV31","cvssMetricV30","cvssMetricV2"]:
-            ml = cve.get("metrics",{}).get(key,[])
-            if ml:
-                cd = ml[0].get("cvssData",{})
-                cvss_score = cd.get("baseScore", 0.0)
-                severity = ml[0].get("baseSeverity", cvss_to_sev(cvss_score)).upper()
-                break
-        cwes = [d["value"] for w in cve.get("weaknesses",[]) for d in w.get("description",[]) if d.get("value","").startswith("CWE-")]
-        cve_record = {
-            "cve_id": cve_id, "tech": tech["name"], "tech_version": tech.get("version"),
-            "description": description,
-            "cvss_score": cvss_score, "severity": severity,
-            "severity_color": SEV_COLORS.get(severity,"#888888"),
-            "cwes": cwes, "published": cve.get("published","")[:10],
-            "nvd_url": f"https://nvd.nist.gov/vuln/detail/{cve_id}"
-        }
-        enrich_cve_details(cve_record)
-        cves.append(cve_record)
-    return cves
+        if version:
+            # Double-check NVD's answer against the configurations ourselves.
+            if not cve_affects_version(cve, vendor, product, version):
+                continue
+            cves.append(_to_record(cve, tech, "confirmed"))
+        else:
+            cves.append(_to_record(cve, tech, "version_unknown"))
+
+    cves.sort(key=lambda c: c["cvss_score"], reverse=True)
+    return cves[:max_results]
 
 
 # run check on all found techs — concurrent parallel scanning....
@@ -223,7 +258,7 @@ def run_vuln_assessment(detected_technologies):
 
     # fetch + enrich one technology — runs in parallel across all techs....
     def fetch_one(tech):
-        cves = fetch_cves(tech, max_results=5)
+        cves = fetch_cves(tech, max_results=10)
         valid = [c for c in cves if "error" not in c]
         err   = [c for c in cves if "error" in c]
         # Metasploit enrichment — adds 'msf_modules' and 'exploit_available' per CVE.
@@ -248,7 +283,9 @@ def run_vuln_assessment(detected_technologies):
                 "max_severity": max((c["severity"] for c in valid), default="NONE"),
                 "max_cvss": max((c["cvss_score"] for c in valid), default=0.0),
                 # convenient rollup for the report/compliance stage
-                "exploitable_cve_count": sum(1 for c in valid if c.get("exploit_available"))
+                "exploitable_cve_count": sum(1 for c in valid if c.get("exploit_available")),
+                "confirmed_cve_count": sum(1 for c in valid if c.get("match_status") == "confirmed"),
+                "version_detected": bool(clean_version(tech.get("version"))),
             }
 
     all_cves.sort(key=lambda x: x["cvss_score"], reverse=True)

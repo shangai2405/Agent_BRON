@@ -5,10 +5,11 @@ import hashlib
 import urllib.parse
 import requests
 import re
+import os
+import ipaddress
+import warnings
 import urllib3
 import mmh3
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 from agent.db import save_scan_features, save_novel_candidate
 from agent.tech_classifier import predict_technologies
@@ -26,6 +27,32 @@ TECH_SIGNATURES = {
     "Bootstrap": {"html_patterns": ["bootstrap.min.css"], "cpe_keyword": "getbootstrap bootstrap"},
     "OpenSSL":   {"headers": ["server:openssl"],          "cpe_keyword": "openssl openssl"},
 }
+
+
+def _is_public_ip(ip: str) -> bool:
+    """False for loopback, private, link-local (incl. 169.254.169.254 cloud metadata), reserved..."""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return addr.is_global
+
+
+def _http_get(url: str, tls_state: dict, **kwargs) -> requests.Response:
+    """
+    GET with certificate verification ON. If the certificate fails to verify, retry once
+    without verification so the passive scan can still fingerprint the site, and record
+    that in tls_state["verify_failed"] so it is reported as a finding instead of hidden.
+    """
+    try:
+        return requests.get(url, verify=True, **kwargs)
+    except requests.exceptions.SSLError as e:
+        tls_state["verify_failed"] = True
+        tls_state.setdefault("error", str(e)[:200])
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", urllib3.exceptions.InsecureRequestWarning)
+            return requests.get(url, verify=False, **kwargs)
+
 
 def _extract_cookies(resp: requests.Response) -> list:
     """Extract cookie names and attributes (HttpOnly, Secure, SameSite, Path)."""
@@ -50,7 +77,7 @@ def _extract_cookies(resp: requests.Response) -> list:
         pass
     return cookies
 
-def _extract_favicon_hash(target_url: str, html_content: str, ua: dict) -> int | None:
+def _extract_favicon_hash(target_url: str, html_content: str, ua: dict, tls_state: dict) -> int | None:
     """
     Fetch the favicon (via <link rel='icon'> or /favicon.ico) and compute
     the Shodan-style mmh3 hash of base64-encoded bytes.
@@ -65,7 +92,7 @@ def _extract_favicon_hash(target_url: str, html_content: str, ua: dict) -> int |
         fav_url = urllib.parse.urljoin(target_url, "/favicon.ico")
 
     try:
-        fav_resp = requests.get(fav_url, headers=ua, timeout=3, verify=False, allow_redirects=True)
+        fav_resp = _http_get(fav_url, tls_state, headers=ua, timeout=3, allow_redirects=True)
         if fav_resp.status_code == 200 and fav_resp.content:
             b64_encoded = codecs.encode(fav_resp.content, "base64")
             return mmh3.hash(b64_encoded)
@@ -108,7 +135,7 @@ def _extract_tls_metadata(hostname: str) -> dict:
             pass
     return tls_info
 
-def _extract_error_dom(target_url: str, ua: dict) -> dict:
+def _extract_error_dom(target_url: str, ua: dict, tls_state: dict) -> dict:
     """
     Send a deliberately-malformed-path request to fingerprint error page structure
     (hash of DOM tag sequence, ignoring dynamic content).
@@ -120,7 +147,7 @@ def _extract_error_dom(target_url: str, ua: dict) -> dict:
     }
     malformed_url = urllib.parse.urljoin(target_url, "/__bron_probe_404_err_fingerprint__")
     try:
-        err_resp = requests.get(malformed_url, headers=ua, timeout=4, verify=False, allow_redirects=False)
+        err_resp = _http_get(malformed_url, tls_state, headers=ua, timeout=4, allow_redirects=False)
         tags = re.findall(r'<([a-zA-Z0-9]+)', err_resp.text)
         if tags:
             tag_sequence = ",".join(t.lower() for t in tags)
@@ -161,12 +188,27 @@ def run_recon(target_url: str) -> dict:
     except socket.gaierror as e:
         result["errors"].append(f"DNS resolution failed: {str(e)}")
 
+    # SSRF guard: this server fetches whatever URL it is given, so refuse internal
+    # addresses (localhost, 10.x, 192.168.x, 169.254.169.254 cloud metadata, ...)
+    # unless explicitly allowed for local testing.
+    if os.getenv("ALLOW_PRIVATE_TARGETS") != "1":
+        blocked = [ip for ip in result["ip_addresses"] if not _is_public_ip(ip)]
+        if blocked:
+            result["errors"].append(
+                f"Refusing to scan non-public address(es) {', '.join(blocked)}. "
+                "Set ALLOW_PRIVATE_TARGETS=1 to scan internal hosts you own."
+            )
+            result["blocked"] = True
+            return result
+
+    tls_state = {"verify_failed": False}
+
     ua = {"User-Agent": "Mozilla/5.0 (compatible; SecurityAnalyzer/1.0)"}
     html_content = ""
     cookies = []
 
     try:
-        resp = requests.get(target_url, headers=ua, timeout=10, allow_redirects=True, verify=False)
+        resp = _http_get(target_url, tls_state, headers=ua, timeout=10, allow_redirects=True)
         result["headers"] = dict(resp.headers)
         html_content = resp.text[:50000]
         cookies = _extract_cookies(resp)
@@ -182,9 +224,9 @@ def run_recon(target_url: str) -> dict:
         result["errors"].append(f"HTTP request failed: {str(e)}")
 
     # Multi-signal feature extraction
-    favicon_hash = _extract_favicon_hash(target_url, html_content, ua)
+    favicon_hash = _extract_favicon_hash(target_url, html_content, ua, tls_state)
     tls_cert = _extract_tls_metadata(hostname)
-    error_dom = _extract_error_dom(target_url, ua)
+    error_dom = _extract_error_dom(target_url, ua, tls_state)
 
     feature_blob = {
         "target_url": target_url,
@@ -295,6 +337,10 @@ def run_recon(target_url: str) -> dict:
     result["favicon_hash"] = favicon_hash
     result["tls_cert"] = tls_cert
     result["error_dom"] = error_dom
+    # True when the site's certificate did NOT verify (expired, self-signed, wrong host).
+    result["tls_verification_failed"] = tls_state["verify_failed"]
+    if tls_state["verify_failed"]:
+        result["errors"].append("TLS certificate failed verification: " + tls_state.get("error", ""))
 
     # 4. Fallback for unknown / novel tech:
     # Stash feature vector in novel_candidates table if below confidence threshold across all known labels

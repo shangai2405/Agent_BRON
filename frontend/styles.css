@@ -1687,3 +1687,13 @@ body {
     width: calc(100% - 40px);
   }
 }
+
+/* Version-match badges on CVE cards */
+.cve-match-tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 20px;
+  border: 1px solid currentColor;
+}
+.cve-match-confirmed { color: #44cc44; }
+.cve-match-possible { color: #8892b0; }

@@ -188,7 +188,9 @@ def analyze_stream():
     return Response(stream_with_context(generate()), mimetype="text/event-stream")
 
 if __name__ == "__main__":
-    import urllib3
-    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-    print("Starting backend on http://localhost:5050")
-    app.run(host="0.0.0.0", port=5050, debug=True)
+    # Bind to localhost and keep Flask's debugger off unless asked for: the Werkzeug
+    # debugger lets anyone who can reach the port run Python on this machine.
+    host = os.getenv("BRON_HOST", "127.0.0.1")
+    debug = os.getenv("FLASK_DEBUG") == "1"
+    print(f"Starting backend on http://{host}:5050 (debug={'on' if debug else 'off'})")
+    app.run(host=host, port=5050, debug=debug)
